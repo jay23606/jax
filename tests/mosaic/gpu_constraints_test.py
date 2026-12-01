@@ -916,11 +916,14 @@ class ConstraintSystemTest(parameterized.TestCase):
   @parameterized.parameters(
       (cs.SMEMTransforms(lc.TileTransform((2, 8)), None), 4, True),
       (cs.SMEMTransforms(lc.TileTransform((2, 8)), None), 3, False),
-      (cs.SMEMTransforms(lc.TileTransform(()), None), 4, True),
       (cs.SMEMTransforms(None, None), 4, True),
   )
   def test_minor_dim_divisible_by_constraint_holds(self, tiling, divisor, expected):
     self.assertEqual(cs.MinorDimDivisibleBy(tiling, divisor).holds(), expected)
+
+  def test_smem_transforms_empty_tile_transform_raises(self):
+    with self.assertRaisesRegex(ValueError, "non-empty tiling"):
+      cs.SMEMTransforms(lc.TileTransform(()), None)
 
   def test_reduce_minor_dim_divisible_by_divisor_holds(self):
     v0 = V(0)

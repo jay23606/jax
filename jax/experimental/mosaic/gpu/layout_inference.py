@@ -219,7 +219,7 @@ def _register_layouts_for_optimized_transfer_to_smem(
     arch: utils.Arch,
 ) -> Iterator[fa.FragmentedLayout]:
   """Yields register layout candidates for optimized transfers to SMEM."""
-  if smem_layout.tiling is None:
+  if not smem_layout.tiling:
     reg_layout = fa.WGStridedFragLayout.from_shaped_type(shaped_type)
     if reg_layout is not None:
       yield reg_layout
@@ -2473,7 +2473,7 @@ def assign_layouts(solution: dict[ValueSite, cs.Constant]) -> None:
       for tl in transforms:
         assert isinstance(tl.layout, cs.SMEMTransforms)
         attrs = []
-        tiling_transform = tl.layout.tiling
+        tiling_transform = tl.layout.tile_transform
         swizzle_v = tl.layout.swizzle
         if tiling_transform is not None:
           attrs.append(layouts_lib.to_transform_attr(tiling_transform))
@@ -2663,7 +2663,7 @@ def _check_unsatisfiable_divisibility_constraints(
 
   for var, cst in system.assignments.items():
     if var in candidates_per_var:
-      if isinstance(cst, cs.SMEMTransforms) and cst.tiling is not None:
+      if isinstance(cst, cs.SMEMTransforms):
         candidates_per_var[var].append(cst)
 
   # We only look at candidates from `OneOf` because candidates extracted from it
@@ -2676,7 +2676,7 @@ def _check_unsatisfiable_divisibility_constraints(
         if var not in candidates_per_var or var in system.assignments:
           continue
         for cand in allowed:
-          if isinstance(cand, cs.SMEMTransforms) and cand.tiling is not None:
+          if isinstance(cand, cs.SMEMTransforms):
             candidates_per_var[var].append(cand)
 
   def _culprit_indices(tiling: tuple[int, ...], multiple: tuple[int, ...]):
@@ -2691,6 +2691,8 @@ def _check_unsatisfiable_divisibility_constraints(
 
   for var, constraint in divides_per_var.items():
     candidates = candidates_per_var[var]
+    if not candidates:
+      continue
     multiple = constraint.tiling_multiple
     if any(cs.Divides(c, multiple).holds() for c in candidates):
       continue
@@ -2698,6 +2700,37 @@ def _check_unsatisfiable_divisibility_constraints(
     # At this point we know that the contradiction for `var` within the `system`
     # exist. We attempt to fetch the troublesome value site to build a localized
     # error message.
+    candidate_tilings = list(dict.fromkeys(cand.tiling for cand in candidates))
+    if all(len(tiling) > len(multiple) for tiling in candidate_tilings):
+      culprit_op = ctx.op_for_constraint.get(constraint)
+      if culprit_op is None:
+        # `ctx.op_for_constraint` only maps original per-op constraints created
+        # before `saturate_divides_constraints_for_equal_vars`, so propagated or
+        # merged `Divides` constraints are not keys in it (and a merged
+        # `Divides` may originate from multiple ops).
+        # Since  `merge_divides_constraints` truncates to `min(len(d0), len(d1))`
+        # any original `Divides` for equivalent vars defining the same len(multiple)
+        # was responsible for capping the rank of the candidate tiling.
+        equal_vars = cs.compute_transitively_equal_vars(system)
+        equiv_vars = {var, *equal_vars.get(var, ())}
+        culprit_op = next(
+            (
+                op
+                for c, op in ctx.op_for_constraint.items()
+                if isinstance(c, cs.Divides)
+                and c.expr in equiv_vars
+                and len(c.tiling_multiple) == len(multiple)
+            ),
+            var.key.operation,
+        )
+      tilings_str = ", ".join(str(t) for t in candidate_tilings)
+      msg = (
+          "Failed to infer a possible set of layouts: all candidate tilings"
+          f" ({tilings_str}) have higher rank than the maximum tileable rank"
+          f" ({len(multiple)})."
+      )
+      raise _construct_value_error_with_op_stacktrace(msg, culprit_op)
+
     def transfer_ops():
       for vs in [var.key] + ctx.value_sites_for_variable.get(var, []):
         if isinstance(vs, ValueSite) and isinstance(
@@ -2706,11 +2739,7 @@ def _check_unsatisfiable_divisibility_constraints(
           yield vs.operation
 
     for op in transfer_ops():
-      for cand in candidates:
-        # TODO(olechwierowicz): If only len(multiple) < len(tiling) candidates
-        # are present we should raise too.
-        assert cand.tiling is not None
-        tiling = cand.tiling.tiling
+      for tiling in candidate_tilings:
         if len(tiling) > len(multiple):
           continue
         # None of the tiling candidates satisfy the constraint. Here
@@ -2748,17 +2777,16 @@ def try_raise_constraint_specific_error(op: ir.OpView, constraint: cs.Constraint
         optimized=optimized
     ):
       match smem_transforms:
-        case cs.SMEMTransforms(tiling=None, swizzle=None):
+        case cs.SMEMTransforms(tiling=(), swizzle=None):
           ref_str = "untransformed ref"
-        case cs.SMEMTransforms(tiling=lc.TileTransform() as t, swizzle=None):
-          ref_str = f"ref with transforms (TilingTransform({t.tiling}),)"
-        case cs.SMEMTransforms(tiling=None, swizzle=s) if s is not None:
+        case cs.SMEMTransforms(tiling=t, swizzle=None):
+          ref_str = f"ref with transforms (TilingTransform({t}),)"
+        case cs.SMEMTransforms(tiling=(), swizzle=s):
           ref_str = f"ref with transforms (SwizzleTransform({s}),)"
         case cs.SMEMTransforms(tiling=t, swizzle=s):
-          assert t is not None and s is not None
           ref_str = (
               "ref with transforms "
-              f"(TilingTransform({t.tiling}), SwizzleTransform({s}))"
+              f"(TilingTransform({t}), SwizzleTransform({s}))"
           )
       opt_str = "optimized " if optimized else ""
       msg = (

@@ -446,6 +446,61 @@ class LayoutInferenceTest(parameterized.TestCase):
     ):
       mgpu.infer_layout(self.module)
 
+  def test_untiled_one_of_candidate_does_not_falsely_report_divisibility_error(
+      self,
+  ):
+    elt_ty = ir.BF16Type.get()
+    i32 = ir.IntegerType.get_signless(32)
+    i16 = ir.IntegerType.get_signless(16)
+    shape = (32, 64)
+
+    with ir.InsertionPoint(self.module.body):
+      gmem_ref, im2col_gmem_ref, smem_ref, barrier, barrier_ref, idx = undefs(
+          ir.MemRefType.get(shape, elt_ty),
+          ir.MemRefType.get((2, 8, 8, 64), elt_ty),
+          ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem()),
+          mgpu.dialect.BarrierType.get(),
+          ir.MemRefType.get([], mgpu.dialect.BarrierType.get()),
+          i32,
+      )
+      zero_i32 = arith.constant(i32, 0)
+      zero_i16 = arith.constant(i16, 0)
+      # AsyncLoadIm2colOp allows both tiled ((8, 64)) and untiled (None) SMEM
+      # transforms in its OneOf constraint, so the dynamic index on AsyncLoadOp
+      # is satisfiable via an untiled layout.
+      mgpu.dialect.AsyncLoadIm2colOp(
+          source=im2col_gmem_ref,
+          destination=smem_ref,
+          barrier=barrier_ref,
+          indices=[zero_i32] * 4,
+          filter_offsets=[zero_i16] * 2,
+          window_lower_bounds=[0, 0],
+          window_upper_bounds=[0, 0],
+          window_strides=[1, 1],
+      )
+      mgpu.dialect.AsyncLoadOp(
+          source=gmem_ref,
+          destination=smem_ref,
+          barrier=barrier,
+          indices=[idx, zero_i32],
+          slice_lengths=shape,
+          collective=ir.ArrayAttr.get([]),
+      )
+
+      # Introduce an unrelated unsatisfiable constraint so layout inference
+      # invokes diagnostics.
+      x, y = undefs(
+          ir.VectorType.get((64, 32), ir.F32Type.get()),
+          ir.VectorType.get((128, 32), ir.F32Type.get()),
+      )
+      x = layout_cast(x, mgpu.WGStridedFragLayout((64, 32), vec_size=1))
+      mgpu.dialect.VectorConcatOp([x, y], 0)
+
+    with self.assertRaisesRegex(
+        ValueError, "user-provided layout casts are unsatisfiable"
+    ):
+      mgpu.infer_layout(self.module)
+
   def test_unsatisfiable_dynamic_index_with_subview_and_wgmma_suggests_multiple_of(
       self,
   ):
@@ -491,6 +546,72 @@ class LayoutInferenceTest(parameterized.TestCase):
         ValueError,
         "Failed to infer a possible set of layouts. You need to prove the"
         " divisibility of index 1 using pl.multiple_of.",
+    ):
+      mgpu.infer_layout(self.module)
+
+  def test_unsatisfiable_expand_shape_with_higher_rank_tiling_candidates_raises(
+      self,
+  ):
+    shape = (64, 64)
+    expanded_shape = (2, 32, 64)
+    elt_ty = ir.BF16Type.get()
+
+    with ir.InsertionPoint(self.module.body):
+      smem_ty = ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem())
+      expanded_ty = ir.MemRefType.get(
+          expanded_shape, elt_ty, memory_space=mgpu.utils.smem()
+      )
+      acc_ty = ir.VectorType.get(shape, elt_ty)
+      acc, lhs, rhs = undefs(acc_ty, smem_ty, smem_ty)
+      memref.ExpandShapeOp(
+          result=expanded_ty,
+          src=rhs,
+          reassociation=[[0, 1], [2]],
+          output_shape=[],
+          static_output_shape=expanded_shape,
+      )
+      mgpu.dialect.WGMMAOp(acc, lhs, rhs)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Failed to infer a possible set of layouts: all candidate tilings"
+        r" .* have higher rank than the maximum tileable rank \(1\)\.",
+    ):
+      mgpu.infer_layout(self.module)
+
+  def test_unsatisfiable_subview_dynamic_size_with_higher_rank_tiling_raises(
+      self,
+  ):
+    shape = (64, 64)
+    elt_ty = ir.BF16Type.get()
+
+    with ir.InsertionPoint(self.module.body):
+      smem_ty = ir.MemRefType.get(shape, elt_ty, memory_space=mgpu.utils.smem())
+      smem_ref, dyn_size = undefs(smem_ty, ir.IndexType.get())
+      transforms = transforms_attr(tiling=(8, 32), swizzle=64)
+      smem_ref = mgpu.dialect.with_transforms(smem_ref, transforms)
+      subview_ty = ir.MemRefType.get(
+          (64, ir.ShapedType.get_dynamic_size()),
+          elt_ty,
+          ir.StridedLayoutAttr.get(0, [64, 1]),
+          memory_space=mgpu.utils.smem(),
+      )
+      memref.SubViewOp(
+          subview_ty,
+          smem_ref,
+          [],
+          [dyn_size],
+          [],
+          static_offsets=[0, 0],
+          static_sizes=[64, ir.ShapedType.get_dynamic_size()],
+          static_strides=[1, 1],
+      )
+
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Failed to infer a possible set of layouts: all candidate tilings"
+        r" \(\(8, 32\)\) have higher rank than the maximum tileable rank"
+        r" \(0\)\.",
     ):
       mgpu.infer_layout(self.module)
 
@@ -1767,7 +1888,7 @@ class LayoutInferenceTest(parameterized.TestCase):
     # Empty tiling is always a possible assignment.
     self.assertIn((var, cs.SMEMTransforms(None, None)), assignments)
     # Check that there is at least one non-empty tiling.
-    self.assertTrue(any(tiling.tiling is not None for _, tiling in assignments))
+    self.assertTrue(any(tiling.tiling for _, tiling in assignments))
 
   @parameterized.parameters([False, True])
   def test_conjure_smem_assignment_from_is_transferable(self, transposed):

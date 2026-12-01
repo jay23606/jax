@@ -96,10 +96,11 @@ class SMEMTransforms:
   """Wraps known SMEM transforms.
 
   If an SMEM reference may, in principle, have transforms but should not be
-  tiled, then `tiling` is `None`.
+  tiled, then `tile_transform` is `None`.
 
   Attributes:
-    tiling: The tiling transform.
+    tile_transform: The tiling transform, or `None` if untiled. When specified
+      we expect `lc.TileTransform.tiling` to be non-empty tuple.
     swizzle: The swizzle pattern length in bytes. Note that it may not
       correspond to the trailing dimension of the provided `tiling`, since these
       expressions may be transposed (swizzle is not transposed along with
@@ -107,18 +108,27 @@ class SMEMTransforms:
 
   """
 
-  tiling: lc.TileTransform | None
+  tile_transform: lc.TileTransform | None
   swizzle: Swizzle
 
   def __post_init__(self):
+    if self.tile_transform is not None and not self.tile_transform.tiling:
+      raise ValueError(
+          "SMEMTransforms requires a non-empty tiling when tile_transform is"
+          " set."
+      )
     if self.swizzle and self.swizzle not in {32, 64, 128}:
       raise ValueError(
           f"Swizzle {self.swizzle} is not supported. Only 32, 64 and 128 are"
           " accepted."
       )
 
+  @property
+  def tiling(self) -> tuple[int, ...]:
+    return self.tile_transform.tiling if self.tile_transform is not None else ()
+
   def __str__(self):
-    return f"C({self.tiling}, {self.swizzle})"
+    return f"C({self.tile_transform}, {self.swizzle})"
 
 
 Constant = RegisterLayout | TMEMLayout | SMEMTransforms
@@ -268,10 +278,9 @@ def reduce_transpose_expression(
   match reduced_expr:
     case Unsatisfiable():
       return Unsatisfiable()
-    case SMEMTransforms(tiling=tile_transform, swizzle=swizzle):
-      if tile_transform is None:
-        return SMEMTransforms(None, swizzle)
-      tiling = tile_transform.tiling
+    case SMEMTransforms(tiling=tiling, swizzle=swizzle):
+      if not tiling:
+        return reduced_expr
       permutation = transpose.permutation
       tiling_offset = len(permutation) - len(tiling)
       # We reject if there's a swap between tiled dimensions and untiled dimensions.
@@ -332,10 +341,9 @@ def reduce_collapse_shape_expression(
   match reduced_expr:
     case Unsatisfiable():
       return Unsatisfiable()
-    case SMEMTransforms(tiling=tile_transform, swizzle=swizzle):
-      if tile_transform is None:
+    case SMEMTransforms(tiling=tiling, swizzle=swizzle):
+      if not tiling:
         return reduced_expr
-      tiling = tile_transform.tiling
       rev_tiling_to_process = list(tiling)[::-1]
       rev_shape_to_process = expr.source_shape[-len(tiling):][::-1]
       # Ensure that the provided tiling applies to the shape. Otherwise, the
@@ -671,12 +679,11 @@ class IsTransferableSmemRegisters(IsTransferable):
       smem_layout: SMEMTransforms,
       reg_layout: fa.FragmentedLayout,
   ) -> bool:
-    tiling_transform = smem_layout.tiling
+    tiling = smem_layout.tiling
     swizzle = smem_layout.swizzle
 
     if not isinstance(reg_layout, fa.TiledLayout):
-      return tiling_transform is None and swizzle is None
-    tiling = tiling_transform.tiling if tiling_transform is not None else ()
+      return not tiling and swizzle is None
     tiling_rank = len(tiling)
 
     # If `tiling_rank` is 0, then we tile by the shape. This is the logic that
@@ -781,11 +788,8 @@ class Divides(_BaseConstraint):
   def _constant_holds(self) -> bool:
     assert isinstance(self.expr, Constant)
     match self.expr:
-      case SMEMTransforms(tiling=None):
-        # If there is no tiling, then this holds trivially.
-        return True
-      case SMEMTransforms(tiling=lc.TileTransform(tiling=t)):
-        tiling = t
+      case SMEMTransforms(tiling=tiling):
+        pass
       case RegisterLayout(
           value=fa.WGStridedFragLayout() | fa.WGSplatFragLayout()
       ):
@@ -795,8 +799,8 @@ class Divides(_BaseConstraint):
       case TMEMLayout(value):
         tiling = value.base_tile_shape
       # We check the case below only because type checker does not recognize
-      # we've covered all `RegisterLayout` or `SMEMTransforms` cases.
-      case SMEMTransforms() | RegisterLayout():
+      # we've covered all `RegisterLayout` cases.
+      case RegisterLayout():
         raise ValueError(f"Unhandled expression: {self.expr}")
       case _ as never:
         assert_never(never)
@@ -833,21 +837,14 @@ class MinorDimDivisibleBy(_BaseConstraint):
   def _constant_holds(self) -> bool:
     assert isinstance(self.expr, Constant)
     match self.expr:
-      case SMEMTransforms(tiling=None):
-        return True
-      case SMEMTransforms(tiling=lc.TileTransform(tiling=t)):
-        tiling = t
-      case RegisterLayout() | SMEMTransforms() | TMEMLayout():
+      case SMEMTransforms(tiling=tiling):
+        return not tiling or tiling[-1] % self.divisor == 0
+      case RegisterLayout() | TMEMLayout():
         raise ValueError(
             f"Unexpected expression {self.expr} in MinorDimDivisibleBy constraint"
         )
       case _ as never:
         assert_never(never)
-
-    if not tiling:
-      return True
-
-    return tiling[-1] % self.divisor == 0
 
   def __str__(self):
     return f"{self.expr}.tiling[-1] % {self.divisor} == 0"
@@ -1399,8 +1396,6 @@ def _is_valid_smem_layout_assignment(
     var: Variable, swizzle: int | None, tiling: lc.TileTransform | None
 ) -> bool:
   assert var.memory_space == MemorySpace.SMEM
-  if tiling and not tiling.tiling:
-    raise NotImplementedError("Empty tiling unsupported")
   # Scalar in SMEM is only valid if it's unswizzled and untiled.
   if not var.shape:
     return tiling is None and swizzle is None
@@ -1460,9 +1455,9 @@ def is_valid_assignment(var: Variable, layout: Constant) -> bool:
     case TMEMLayout(value=tmem_layout):
       assert var.memory_space == MemorySpace.TMEM
       return _is_valid_tmem_layout_assignment(var.shape, tmem_layout)
-    case SMEMTransforms(tiling=tiling, swizzle=swizzle):
+    case SMEMTransforms(tile_transform=tile_transform, swizzle=swizzle):
       assert var.memory_space == MemorySpace.SMEM
-      return _is_valid_smem_layout_assignment(var, swizzle, tiling)
+      return _is_valid_smem_layout_assignment(var, swizzle, tile_transform)
     case _:
       raise ValueError(f"Unsupported layout type: {type(layout)}")
 

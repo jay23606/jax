@@ -2291,11 +2291,10 @@ def _check_collapse_shape(
 
   assert isinstance(collapsed_tiling, cs.SMEMTransforms)
   expected_t_out = collapsed_tiling.tiling
-  assert expected_t_out is not None
-  if expected_t_out != t_out:
+  if expected_t_out != t_out.tiling:
     raise ValueError(
         "Input/output tiling mismatch when attempting to collapse a shape. "
-        f"Expected output tiling to be {expected_t_out.tiling} for input "
+        f"Expected output tiling to be {expected_t_out} for input "
         f"tiling {t_in.tiling}, but got {t_out.tiling}"
     )
 
